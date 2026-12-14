@@ -106,9 +106,27 @@ def response_error_detail(response):
     try:
         data = response.json()
         error = data.get("error", {})
-        return error.get("message") or data.get("odata.error", {}).get("message", {}).get("value")
+        message = error.get("message")
+        if isinstance(message, dict):
+            message = message.get("value")
+        return message or data.get("odata.error", {}).get("message", {}).get("value")
     except (ValueError, AttributeError):
         return None
+
+
+def sharepoint_auth_error_detail(response):
+    location = response.headers.get("Location", "")
+    if location:
+        if "login" in location.lower() or "oauth" in location.lower():
+            return "Cookie ถูกปฏิเสธหรือหมดอายุ และ SharePoint redirect ไปหน้า login"
+        return "SharePoint redirect ไปยัง URL อื่น"
+
+    detail = response_error_detail(response)
+    if detail:
+        return str(detail).strip().replace("\r", " ").replace("\n", " ")[:300]
+
+    body = str(response.text or "").strip().replace("\r", " ").replace("\n", " ")
+    return body[:300] if body else "ไม่มีรายละเอียดจาก SharePoint"
 
 def process_sharepoint_permission(site_url, relative_folder_path, email, action_type, role_name, start_date="", end_date=""):
     graph_ready, graph_message = check_graph_connection()
@@ -124,13 +142,26 @@ def process_sharepoint_permission(site_url, relative_folder_path, email, action_
     
     # ดึง Request Digest Token
     context_url = f"{site_url}/_api/contextinfo"
-    headers_ctx = {"Accept": "application/json;odata=verbose"}
+    headers_ctx = {
+        "Accept": "application/json;odata=verbose",
+        "User-Agent": "SharePoint-Permission-Manager/1.0",
+        "X-FORMS_BASED_AUTH_ACCEPTED": "f"
+    }
     
     try:
-        res_ctx = requests.post(context_url, cookies=cookies, headers=headers_ctx)
+        res_ctx = requests.post(
+            context_url,
+            cookies=cookies,
+            headers=headers_ctx,
+            allow_redirects=False,
+            timeout=20
+        )
         if res_ctx.status_code != 200:
-            # ลบบรรทัด os.remove(COOKIE_FILE) ออกแล้ว
-            return {"status": "Error", "remark": f"Cookie หมดอายุ หรือ site_url ผิด (HTTP {res_ctx.status_code})"}
+            detail = sharepoint_auth_error_detail(res_ctx)
+            return {
+                "status": "Error",
+                "remark": f"SharePoint authentication/authorization failed (HTTP {res_ctx.status_code}): {detail}"
+            }
             
         form_digest = res_ctx.json()['d']['GetContextWebInformation']['FormDigestValue']
     except Exception as e:
@@ -140,6 +171,8 @@ def process_sharepoint_permission(site_url, relative_folder_path, email, action_
     headers = {
         "Accept": "application/json;odata=verbose",
         "Content-Type": "application/json;odata=verbose",
+        "User-Agent": "SharePoint-Permission-Manager/1.0",
+        "X-FORMS_BASED_AUTH_ACCEPTED": "f",
         "X-RequestDigest": form_digest
     }
 
@@ -148,7 +181,7 @@ def process_sharepoint_permission(site_url, relative_folder_path, email, action_
 
     # Break Inheritance
     break_url = f"{folder_url}/breakroleinheritance(copyRoleAssignments=true, clearSubscopes=true)"
-    break_res = requests.post(break_url, cookies=cookies, headers=headers)
+    break_res = requests.post(break_url, cookies=cookies, headers=headers, timeout=20)
     if break_res.status_code not in [200, 204]:
         detail = response_error_detail(break_res)
         suffix = f": {detail}" if detail else ""
@@ -156,7 +189,7 @@ def process_sharepoint_permission(site_url, relative_folder_path, email, action_
 
     # Get Principal ID จาก Email
     ensure_url = f"{site_url}/_api/web/ensureuser"
-    user_res = requests.post(ensure_url, cookies=cookies, headers=headers, json={"logonName": email})
+    user_res = requests.post(ensure_url, cookies=cookies, headers=headers, json={"logonName": email}, timeout=20)
     if user_res.status_code not in [200, 201]:
         detail = response_error_detail(user_res)
         suffix = f": {detail}" if detail else ""
@@ -167,7 +200,7 @@ def process_sharepoint_permission(site_url, relative_folder_path, email, action_
     if action_type == "GRANT":
         role_def_id = 1073741827 if "Edit" in role_name else 1073741826
         add_url = f"{folder_url}/roleassignments/addroleassignment(principalid={principal_id}, roledefid={role_def_id})"
-        res = requests.post(add_url, cookies=cookies, headers=headers)
+        res = requests.post(add_url, cookies=cookies, headers=headers, timeout=20)
         
         if res.status_code in [200, 201, 204]:
             status_text = "Edit" if role_def_id == 1073741827 else "Read Only"
@@ -188,7 +221,7 @@ def process_sharepoint_permission(site_url, relative_folder_path, email, action_
         delete_headers["IF-MATCH"] = "*"
         delete_headers["X-HTTP-Method"] = "DELETE"
         
-        res = requests.post(remove_url, cookies=cookies, headers=delete_headers)
+        res = requests.post(remove_url, cookies=cookies, headers=delete_headers, timeout=20)
         
         # 200, 204 คือลบสำเร็จ | 404 คือไม่มีสิทธิ์เดิมอยู่แล้ว
         if res.status_code in [200, 204, 404, 500]:

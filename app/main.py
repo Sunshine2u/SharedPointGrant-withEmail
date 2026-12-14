@@ -1,6 +1,6 @@
 from flask import Flask, render_template, jsonify, request
 from excel_service import read_excel_data, update_excel_logs, update_permission, copy_permission, delete_permission
-from sharepoint_service import process_sharepoint_permission, get_server_relative_path
+from sharepoint_service import process_sharepoint_permission, get_server_relative_path, derive_sharepoint_site_url, resolve_sharepoint_root, get_sharepoint_cookies
 from datetime import datetime
 import urllib.parse
 import os
@@ -46,9 +46,10 @@ def run_execute_job(job_id, action, selected_ids):
     try:
         excel_info = read_excel_data()
         main_path_url = excel_info['main_path']
-        parsed_main = urllib.parse.urlparse(main_path_url)
-        site_name = parsed_main.path.split('/sites/')[1].split('/')[0] if '/sites/' in parsed_main.path else ''
-        site_url = f"{parsed_main.scheme}://{parsed_main.netloc}/sites/{site_name}"
+        site_url = derive_sharepoint_site_url(main_path_url)
+        if not site_url:
+            raise ValueError("รูปแบบ main_path ใน Excel ไม่ใช่ SharePoint /sites/ URL หรือ sharing URL ที่รองรับ")
+        root_path = resolve_sharepoint_root(main_path_url, get_sharepoint_cookies())
         selected = {str(value) for value in selected_ids}
         items = [item for item in excel_info['permissions'] if str(item['id']) in selected]
         results = []
@@ -59,7 +60,7 @@ def run_execute_job(job_id, action, selected_ids):
         for position, item in enumerate(items, start=1):
             with jobs_lock:
                 jobs[job_id].update({"current": position, "current_id": item['id']})
-            rel_path = get_server_relative_path(main_path_url, item['path_sub'])
+            rel_path = get_server_relative_path(main_path_url, item['path_sub'], root_path=root_path)
             try:
                 res = process_sharepoint_permission(
                     site_url=site_url,

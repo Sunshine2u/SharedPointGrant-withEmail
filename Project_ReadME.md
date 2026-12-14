@@ -1,4 +1,5 @@
 # 📘 Technical Documentation & Knowledge Base
+
 ## SharePoint Permission Manager (MTI Budget 2026)
 
 เอกสารสรุปสถาปัตยกรรมระบบ โครงสร้างข้อมูล และคู่มือการพัฒนาต่อสำหรับ **SharePoint Permission Manager** ซึ่งเป็นระบบบริหารจัดการสิทธิ์ (Access Control System) บน SharePoint Online แบบอัตโนมัติ ออกแบบมาเพื่อรองรับการจัดสรรสิทธิ์โฟลเดอร์งบประมาณ MTI Budget 2026 ผ่าน Web Dashboard (Flask Framework) ร่วมกับการอัปเดตไฟล์ Excel และการส่งแจ้งเตือนผ่านอีเมล
@@ -13,7 +14,8 @@ sharepoint-permission-manager/
 │   └── excel_config.xlsx        # ไฟล์ Excel กำหนด URL หลัก และตารางรายชื่อผู้ได้รับสิทธิ์
 ├── config/
 │   ├── .env                     # ค่าความลับสำหรับการเชื่อมต่อ
-│   └── .env.example             # ตัวอย่างค่าตั้งต้น
+│   ├── .env.example             # ตัวอย่างค่าตั้งต้น
+│   └── requirements.txt         # รายการ Python Package Dependencies
 ├── static/
 │   └── js/
 │       └── app.js               # Frontend Controller (Fetch API, DOM Rendering, Console Logger)
@@ -23,8 +25,7 @@ sharepoint-permission-manager/
 │   ├── excel_service.py         # Service อ่าน/บันทึกไฟล์ Excel (Pandas + OpenPyXL)
 │   ├── sharepoint_service.py    # Core Service บริหารจัดการสิทธิ์ SharePoint REST API & Email Engine
 │   └── main.py                  # Flask HTTP Server & Gateway API Controller
-├── sp_cookies.json              # ไฟล์จัดเก็บ Cookie Authentication (rtFa, FedAuth)
-└── requirements.txt             # รายการ Python Package Dependencies
+└── ++Start_App.bat              # Launcher สำหรับตรวจ Python, ติดตั้ง package และเปิด Flask
 ```
 
 ### องค์ประกอบเชิงระบบ (System Components)
@@ -41,9 +42,9 @@ sharepoint-permission-manager/
       IDs & Action
          │
          ▼
- ┌────────────────┐   1. Break Inheritance  ┌──────────────────────┐
- │    main.py     │ ──2. Ensure User (ID)─> │   SharePoint Online  │
- │  (Flask API)   │ ──3. Add/Remove Role──> │     REST API Web     │
+ ┌────────────────┐   1. Resolve B2 Root   ┌──────────────────────┐
+ │    main.py     │ ──2. Break Inheritance─> │   SharePoint Online  │
+ │  (Flask API)   │ ──3. Ensure/Add Role──> │     REST API Web     │
  └───────┬────────┘                         └──────────────────────┘
          │
          ├────────────────────────────────> ┌──────────────────────┐
@@ -64,9 +65,13 @@ sharepoint-permission-manager/
 ไฟล์ `data/excel_config.xlsx` แบ่งออกเป็น 2 Sheets หลัก:
 
 ### 2.1 Sheet: `Main`
-เก็บตั้งค่า Root Path ของ SharePoint Site
-* **Cell [Row 2, Column B]**: เก็บ `main_path_url` เช่น 
-  `https://muangthaiinsurance.sharepoint.com/sites/MTI-Finance-Budgeting/Shared%20Documents/General/++Budget2026/`
+เก็บ URL ของโฟลเดอร์ SharePoint หลักที่ใช้สำหรับ resolve site และ server-relative root
+* **Cell [Row 2, Column B]**: รองรับทั้ง
+  * SharePoint sharing link:
+    `https://muangthaiinsurance.sharepoint.com/:f:/s/MTI-Finance-Budgeting/<sharing-token>`
+  * Canonical SharePoint URL:
+    `https://muangthaiinsurance.sharepoint.com/sites/MTI-Finance-Budgeting/Shared Documents/General/++Budget2026/`
+* ระบบอ่าน URL นี้และใช้ SharePoint cookie เพื่อ resolve เป็น `/sites/{site-name}/...` ก่อนคำนวณเส้นทางโฟลเดอร์
 
 ### 2.2 Sheet: `Manage Permission`
 เก็บข้อมูลตารางกำหนดสิทธิ์ เริ่มอ่านข้อมูลตั้งแต่ **Row Index 3** (Header อยู่ใน Row 1-2)
@@ -74,7 +79,7 @@ sharepoint-permission-manager/
 | Col | Column Name | Python Index | Data Type | Description |
 | :---: | :--- | :---: | :---: | :--- |
 | **A** | ลำดับ (ID) | Col 0 | Integer/String | Identifier ประจำรายการ |
-| **B** | Path_ย่อย | Col 1 | String | Sub-folder path ที่ต้องการจัดการสิทธิ์ |
+| **B** | Path_ย่อย | Col 1 | String | Sub-folder path ที่ต่อจาก root ที่ resolve ได้จาก `Main!B2` |
 | **C** | *(Reserved)* | Col 2 | - | คอลัมน์สำรอง |
 | **D** | Email | Col 3 | String | UPN / Email ของผู้ใช้งานใน Tenant |
 | **E** | ระดับสิทธิ์ | Col 4 | String | `Edit` หรือ `Read` / `Read Only` |
@@ -151,6 +156,8 @@ sequenceDiagram
     participant SP as SharePoint REST API
     participant Mail as Microsoft Graph API
 
+    App->>SP: GET B2 sharing/canonical URL ด้วย rtFa/FedAuth
+    SP-->>App: Resolve canonical site และ server-relative folder root
     App->>SP: POST /_api/contextinfo (Request X-RequestDigest)
     SP-->>App: Return FormDigestValue
     App->>SP: POST /breakroleinheritance(copyRoleAssignments=true, clearSubscopes=true)
@@ -170,23 +177,22 @@ sequenceDiagram
 ```
 
 ### 4.3 URL Construction & Encoding Logic
-เพื่อป้องกันปัญหา Path พิเศษที่มีภาษาไทย อักขระพิเศษ (`+`, `)`, ` `) และปัญหา Path ซ้ำซ้อน:
+เพื่อรองรับทั้ง sharing link และ canonical SharePoint URL โดยไม่เดา document library:
 
-1. **Server Relative Path**:
-   `get_server_relative_path()` จะทำการสกัด `/sites/{site_name}` ออกจาก URL หลัก และรวมเข้ากับ `sub_path` เพื่อใช้ยิง REST API
-2. **Double Path Protection (ใน `send_notification_email`)**:
-   ทำการสกัด Domain หลักออกมา และเช็คว่า `folder_path` มีคำว่า `sites/` อยู่แล้วหรือไม่ เพื่อป้องกัน URL พิกลพิกาล เช่น `.../Shared Documents//sites/...`
-   ```python
-   parsed = urllib.parse.urlparse(site_url)
-   domain_url = f"{parsed.scheme}://{parsed.netloc}"
-   clean_path = folder_path.lstrip('/')
-   encoded_path = urllib.parse.quote(clean_path)
+1. **Site URL**:
+   `derive_sharepoint_site_url()` แปลง URL `/sites/{site_name}/...` หรือ sharing URL `/:f:/s/{site_name}/...` เป็น
+   `https://{tenant}.sharepoint.com/sites/{site_name}`
 
-   if clean_path.startswith("sites/"):
-       folder_url = f"{domain_url}/{encoded_path}"
-   else:
-       folder_url = f"{site_url}/Shared%20Documents/{encoded_path}"
-   ```
+2. **Resolve Folder Root จาก `Main!B2`**:
+   `resolve_sharepoint_root()` เปิดลิงก์ B2 ด้วย `rtFa` และ `FedAuth`, ตรวจ `response.url`, redirect query (`id`, `RootFolder`), HTML fields เช่น `ServerRelativeUrl`, หรือ final URL
+   จากนั้น return server-relative path ที่ขึ้นต้น `/sites/{site-name}/...`
+   หาก resolve ไม่สำเร็จ ระบบจะส่งกลับข้อความชัดเจนและหยุดก่อนยิง REST โดยไม่เดา `/Shared Documents/General/++Budget2026`
+
+3. **Server-relative Path**:
+   `get_server_relative_path()` รวม root ที่ resolve ได้เข้ากับ `sub_path` จากคอลัมน์ B และป้องกันการต่อชื่อโฟลเดอร์ซ้ำ
+
+4. **Encoding**:
+   ระบบทำ URL encoding สำหรับโฟลเดอร์ใน REST request และใช้รูปแบบ SharePoint folder URL สำหรับลิงก์อีเมล
 
 ---
 
@@ -203,7 +209,8 @@ sequenceDiagram
   AZURE_CLIENT_SECRET=<Client Secret Value>
   GROUP_SENDER_EMAIL=budget_2026@muangthaiinsurance.com
   ```
-* **Cookie Expiration Handling**: หาก Cookie หมดอายุ (`HTTP 401 / 403`) ระบบจะ **ไม่มีการลบไฟล์ `sp_cookies.json` ทิ้งอัตโนมัติ** แต่จะ Return Error ให้ผู้ใช้ทราบ เพื่อให้ผู้ดูแลระบบสามารถคัดลอกค่า Cookie ใหม่จาก Browser (F12 -> Application -> Cookies) มาวางทับได้สะดวก
+* **Cookie Expiration Handling**: หาก `_api/contextinfo` ตอบ `401`/`403` หรือ redirect ออกจาก SharePoint ระบบจะ return ข้อความ authentication/authorization failure พร้อมรายละเอียดที่หลบหน้าจากค่า cookie
+* เมื่อ resolver ไม่พบ server-relative root จาก sharing link ระบบจะตอบว่าไม่สามารถ resolve จาก `Main!B2` ได้ และไม่ส่ง path ที่เดาไปยิง SharePoint
 
 ---
 
@@ -238,11 +245,12 @@ sequenceDiagram
 
 | Issue / Symptom | Cause | Solution |
 | :--- | :--- | :--- |
-| **HTTP 401 / Auth Failed** | Cookie `rtFa` หรือ `FedAuth` หมดอายุ | เปิด SharePoint บน Browser กด F12 คัดลอกค่า Cookie ใหม่ไปอัปเดตใน `.env` ที่ `SP_RTFA` และ `SP_FEDAUTH` |
-| **PermissionError: [Errno 13]** | มีการเปิดไฟล์ `excel_config.xlsx` ค้างไว้อยู่ | ปิดโปรแกรม Microsoft Excel แล้วกดสั่งประมวลผลใหม่อีกครั้ง |
-| **User not found: {email}** | อีเมลใน Excel ไม่มีอยู่ใน Tenant MTI | ตรวจสอบคำผิดในอีเมล หรือตรวจสอบว่า User มี Account ในระบบ MTI หรือไม่ |
-| **Path ซ้อนกันใน Email Link** | ลิงก์ในอีเมลมี `/sites/...` สองรอบ | ตรวจสอบว่าใช้ฟังก์ชัน `send_notification_email()` ฉบับปรับปรุงที่มีการใช้ `domain_url` หรือยัง |
-| **GRANT Failed (Code: 400/500)** | Path โฟลเดอร์ใน SharePoint ไม่มีอยู่จริง | ตรวจสอบว่าได้สร้าง Folder ย่อยบน SharePoint ตรงตาม Path ใน Excel หรือยัง |
+| **HTTP 401 / 403** | Cookie `rtFa` หรือ `FedAuth` หมดอายุ ถูกปฏิเสธ หรือ sharing URL redirect ไปหน้า login | ตรวจค่าคุกกี้ใหม่จาก SharePoint แล้วอัปเดต `.env`; ตรวจสิทธิ์เข้าถึง site จากบัญชีที่ครอบครอง cookie |
+| **Cannot resolve main!B2** | URL ใน `Main!B2` ไม่ใช่รูปแบบที่รองรับ หรือ cookie ไม่สามารถเข้าถึงโฟลเดอร์ได้ | ใช้ SharePoint sharing link หรือ canonical `/sites/` URL และตรวจว่าโฟลเดอร์ถูกแชร์/เข้าถึงได้ |
+| **Break inheritance / GRANT Failed (HTTP 404)** | server-relative path ไม่ตรงกับโฟลเดอร์จริง | ตรวจผล resolved root และคอลัมน์ `B` ใน Excel ว่าเมื่อรวมกันแล้วตรงกับโฟลเดอร์ใน SharePoint |
+| **PermissionError: [Errno 13]** | มีการเปิดไฟล์ `excel_config.xlsx` ค้างไว้อยู่ | ปิด Microsoft Excel แล้วกดสั่งประมวลผลใหม่ |
+| **User not found: {email}** | อีเมลใน Excel ไม่มีอยู่ใน Tenant MTI | ตรวจสอบคำผิดและสถานะ Account ของผู้ใช้ใน Microsoft Entra/MTI Tenant |
+| **GRANT Failed (Code: 400/500)** | Path หรือ role assignment ไม่ถูกต้อง | ตรวจว่าฟังก์ชัน resolve ได้ server-relative path จริง และโฟลเดอร์มีอยู่ใน SharePoint |
 
 ---
 

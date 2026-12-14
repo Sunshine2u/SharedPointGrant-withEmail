@@ -1,6 +1,7 @@
 import requests
 import urllib.parse
 import os
+import re
 from datetime import datetime
 from html import escape
 from dotenv import load_dotenv
@@ -41,18 +42,98 @@ def get_sharepoint_cookies():
         "FedAuth": FedAuth
     }
 
-def get_server_relative_path(main_path_url, sub_path):
-    parsed_main = urllib.parse.urlparse(main_path_url)
+def derive_sharepoint_site_url(main_path_url):
+    parsed_main = urllib.parse.urlparse(str(main_path_url).strip())
     path_decoded = urllib.parse.unquote(parsed_main.path)
-    
-    if "/sites/" in path_decoded:
-        base_path = "/sites/" + path_decoded.split("/sites/")[1]
-    else:
-        base_path = path_decoded
 
+    if "/sites/" in path_decoded:
+        site_name = path_decoded.split("/sites/", 1)[1].split("/", 1)[0]
+    else:
+        sharing_match = urllib.parse.urlparse(str(main_path_url).strip())
+        sharing_path = urllib.parse.unquote(sharing_match.path)
+        site_match = None
+        if "/:f:/s/" in sharing_path:
+            site_match = sharing_path.split("/:f:/s/", 1)[1].split("/", 1)[0]
+        elif "/:b:/r/sites/" in sharing_path:
+            site_match = sharing_path.split("/:b:/r/sites/", 1)[1].split("/", 1)[0]
+        if not site_match:
+            return ""
+        site_name = site_match
+
+    return f"{parsed_main.scheme}://{parsed_main.netloc}/sites/{urllib.parse.quote(site_name, safe='')}"
+
+
+def resolve_sharepoint_root(main_path_url, cookies):
+    parsed = urllib.parse.urlparse(str(main_path_url).strip())
+    if "/sites/" in urllib.parse.unquote(parsed.path):
+        return urllib.parse.unquote(parsed.path).rstrip("/")
+
+    try:
+        response = requests.get(
+            str(main_path_url).strip(),
+            cookies=cookies,
+            headers={
+                "Accept": "text/html,application/xhtml+xml",
+                "User-Agent": "SharePoint-Permission-Manager/1.0"
+            },
+            allow_redirects=True,
+            timeout=30
+        )
+    except requests.RequestException as error:
+        raise RuntimeError(f"ไม่สามารถ resolve ลิงก์ SharePoint จาก B2: {error}")
+
+    candidates = []
+    for candidate_url in [response.url, response.headers.get("Location", "")]:
+        if not candidate_url:
+            continue
+        candidate_parsed = urllib.parse.urlparse(candidate_url)
+        query = urllib.parse.parse_qs(candidate_parsed.query)
+        for key in ("id", "RootFolder", "rootFolder"):
+            value = query.get(key)
+            if value:
+                candidates.append(urllib.parse.unquote(value[0]))
+
+    patterns = (
+        r'["\\]?ServerRelativeUrl["\\]?\s*[:=]\s*["\\]([^"\\]+)',
+        r'["\\]?serverRelativeUrl["\\]?\s*[:=]\s*["\\]([^"\\]+)',
+    )
+    for pattern in patterns:
+        candidates.extend(urllib.parse.unquote(match) for match in re.findall(pattern, response.text or ""))
+
+    final_path = urllib.parse.unquote(urllib.parse.urlparse(response.url).path)
+    if "/_layouts/15/" not in final_path and "/forms/" not in final_path.lower():
+        candidates.append(final_path)
+
+    for candidate in candidates:
+        normalized = candidate.replace("\\", "/").strip()
+        if normalized.startswith("/") and "/sites/" in normalized:
+            return normalized.rstrip("/")
+
+    raise RuntimeError(
+        "ไม่สามารถอ่าน server-relative folder path จากลิงก์ B2 ได้ "
+        "กรุณาวาง canonical SharePoint URL เช่น https://tenant.sharepoint.com/sites/ชื่อ-site/Shared Documents/... ใน B2"
+    )
+
+
+def get_server_relative_path(main_path_url, sub_path, root_path=None):
     clean_sub = sub_path.replace("\\", "/").strip("/")
-    full_path = f"{base_path}/{clean_sub}".rstrip("/")
-    return full_path
+
+    if root_path:
+        base_path = root_path.rstrip("/")
+    else:
+        parsed_main = urllib.parse.urlparse(main_path_url)
+        path_decoded = urllib.parse.unquote(parsed_main.path)
+        if "/sites/" in path_decoded:
+            base_path = "/sites/" + path_decoded.split("/sites/")[1]
+        else:
+            raise ValueError("ต้อง resolve ลิงก์ sharing จาก B2 ก่อนสร้าง server-relative path")
+
+    if clean_sub:
+        sub_suffix = f"/{clean_sub.rstrip('/')}"
+        if base_path.rstrip("/").endswith(sub_suffix):
+            return base_path.rstrip("/")
+        return f"{base_path}/{clean_sub}".rstrip("/")
+    return base_path.rstrip("/")
 
 def build_sharepoint_folder_url(site_url, folder_path):
     parsed = urllib.parse.urlparse(site_url)
